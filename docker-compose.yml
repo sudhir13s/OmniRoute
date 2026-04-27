@@ -3,19 +3,29 @@
 # ──────────────────────────────────────────────────────────────────────
 #
 #  Profiles:
+#    full  → ALL-IN-ONE: OmniRoute (all CLIs) + Ollama + host access
+#            for LM Studio. Single command to get everything running.
 #    base  → minimal image, no CLI tools
 #    cli   → CLIs installed inside the container (portable)
 #    host  → runner-base + host-mounted CLI binaries (Linux-first)
+#    local-models → Ollama container for local model inference
 #    cliproxyapi → CLIProxyAPI sidecar on port 8317
 #
 #  Usage:
+#    docker compose --profile full up -d --build      ← RECOMMENDED
 #    docker compose --profile base up -d
 #    docker compose --profile cli up -d
 #    docker compose --profile host up -d
+#    docker compose --profile cli --profile local-models up -d
 #    docker compose --profile cliproxyapi up -d
 #    docker compose --profile cli --profile cliproxyapi up -d
 #
 #  Before first run, copy .env.example → .env and edit your secrets.
+#
+#  Local model access:
+#    Ollama (in Docker):   http://ollama:11434/v1  (container network)
+#    LM Studio (on host):  http://host.docker.internal:1234/v1
+#    Ollama (on host):     http://host.docker.internal:11434/v1
 # ──────────────────────────────────────────────────────────────────────
 
 x-common: &common
@@ -37,6 +47,100 @@ x-common: &common
     start_period: 15s
 
 services:
+  # ════════════════════════════════════════════════════════════════════
+  #  Profile: full — ALL-IN-ONE (recommended for local development)
+  #
+  #  What you get:
+  #    • OmniRoute with ALL CLIs (Claude Code, Codex, Gemini CLI,
+  #      OpenClaw, Droid) built into the container
+  #    • Ollama running alongside for local model inference
+  #    • host.docker.internal mapped so you can reach LM Studio,
+  #      Ollama, or any other service running on your Mac/host
+  #    • Host CLI config dirs mounted (r/w) so OAuth tokens from
+  #      Claude/Codex/Cursor persist across container restarts
+  #
+  #  After startup:
+  #    Dashboard:  http://localhost:20128
+  #    API:        http://localhost:20129/v1
+  #    Ollama:     http://localhost:11434  (also http://ollama:11434
+  #               from inside OmniRoute container)
+  #
+  #  Connect local models in Dashboard → Add OpenAI-Compatible:
+  #    Ollama (Docker):  http://ollama:11434/v1
+  #    LM Studio (host): http://host.docker.internal:1234/v1
+  #    Ollama (host):    http://host.docker.internal:11434/v1
+  # ════════════════════════════════════════════════════════════════════
+  omniroute-full:
+    <<: *common
+    container_name: omniroute
+    build:
+      context: .
+      target: runner-cli
+    image: omniroute:full
+    ports:
+      - "${DASHBOARD_PORT:-${PORT:-20128}}:${DASHBOARD_PORT:-${PORT:-20128}}"
+      - "${API_PORT:-20129}:${API_PORT:-20129}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      ollama-full:
+        condition: service_started
+    volumes:
+      - omniroute-data:/app/data
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /usr/libexec/docker/cli-plugins:/usr/libexec/docker/cli-plugins:ro
+      - ${AUTO_UPDATE_HOST_REPO_DIR:-.}:/workspace/omniroute:rw
+      # ── Host CLI config mounts (persist OAuth tokens + settings) ──
+      # Each CLI tool stores auth tokens and config in its own directory.
+      # Mounting these ensures OAuth sessions survive container restarts.
+      #
+      # Claude Code — OAuth tokens, settings, conversation history
+      - ~/.claude:/root/.claude:rw
+      # Codex CLI — auth.json (OAuth), config.toml
+      - ~/.codex:/root/.codex:rw
+      # Gemini CLI — Google OAuth tokens, session data
+      - ~/.gemini:/root/.gemini:rw
+      # Antigravity (Google Gemini Code Assist) — Google OAuth tokens
+      - ~/.antigravity:/root/.antigravity:rw
+      # Cursor — cli-config.json, agent state
+      - ~/.cursor:/root/.cursor:rw
+      - ~/.config/cursor:/root/.config/cursor:rw
+      # OpenClaw — settings, auth
+      - ~/.openclaw:/root/.openclaw:rw
+      # Droid (Factory) — settings
+      - ~/.factory:/root/.factory:rw
+      # Cline — globalState, secrets
+      - ~/.cline:/root/.cline:rw
+      # Continue — config.json
+      - ~/.continue:/root/.continue:rw
+      # Qoder — auth.json, settings
+      - ~/.qoder:/root/.qoder:rw
+      # Kilo Code — auth.json
+      - ~/.local/share/kilo:/root/.local/share/kilo:rw
+      # OpenCode — config
+      - ~/.config/opencode:/root/.config/opencode:rw
+      # Google Cloud / gcloud (shared by Gemini CLI + Antigravity OAuth)
+      - ~/.config/gcloud:/root/.config/gcloud:rw
+    profiles:
+      - full
+
+  ollama-full:
+    container_name: ollama
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama-models:/root/.ollama
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:11434/api/tags || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    profiles:
+      - full
+
   # ── Profile: base (minimal, no CLI tools) ──────────────────────────
   omniroute-base:
     <<: *common
@@ -48,6 +152,8 @@ services:
     ports:
       - "${DASHBOARD_PORT:-${PORT:-20128}}:${DASHBOARD_PORT:-${PORT:-20128}}"
       - "${API_PORT:-20129}:${API_PORT:-20129}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     profiles:
       - base
 
@@ -62,6 +168,8 @@ services:
     ports:
       - "${DASHBOARD_PORT:-${PORT:-20128}}:${DASHBOARD_PORT:-${PORT:-20128}}"
       - "${API_PORT:-20129}:${API_PORT:-20129}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - omniroute-data:/app/data
       - /var/run/docker.sock:/var/run/docker.sock
@@ -103,14 +211,40 @@ services:
       # Node global binaries (adjust node version path)
       # - ~/.nvm/versions/node/v22.16.0/bin:/host-node/bin:ro
       # ── Host config mounts (read-write) ──
-      - ~/.codex:/host-home/.codex:rw
       - ~/.claude:/host-home/.claude:rw
+      - ~/.codex:/host-home/.codex:rw
+      - ~/.gemini:/host-home/.gemini:rw
+      - ~/.antigravity:/host-home/.antigravity:rw
       - ~/.factory:/host-home/.factory:rw
       - ~/.openclaw:/host-home/.openclaw:rw
       - ~/.cursor:/host-home/.cursor:rw
       - ~/.config/cursor:/host-home/.config/cursor:rw
+      - ~/.cline:/host-home/.cline:rw
+      - ~/.continue:/host-home/.continue:rw
+      - ~/.qoder:/host-home/.qoder:rw
+      - ~/.local/share/kilo:/host-home/.local/share/kilo:rw
+      - ~/.config/opencode:/host-home/.config/opencode:rw
+      - ~/.config/gcloud:/host-home/.config/gcloud:rw
     profiles:
       - host
+
+  # ── Profile: local-models (Ollama standalone, pair with cli/base) ──
+  ollama:
+    container_name: ollama
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama-models:/root/.ollama
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:11434/api/tags || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    profiles:
+      - local-models
 
   # ── Profile: cliproxyapi (CLIProxyAPI as sidecar) ─────────────────
   cliproxyapi:
@@ -139,3 +273,5 @@ volumes:
     name: omniroute-data
   cliproxyapi-data:
     name: cliproxyapi-data
+  ollama-models:
+    name: ollama-models
